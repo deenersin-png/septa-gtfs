@@ -343,8 +343,13 @@ function timeToSec(t) {
 //   s: { stop_id: [name, lat, lng] }       only the stops this route uses
 //   p: [ [[seq, stop_id, timepoint], …] ]  stop patterns, in stop order
 //   o: [ [min, …] ]                         minutes after the trip's first stop
-//   t: { trip_id: [pattern index, offsets index] }
-function emitStops(trips, stopInfo) {
+//   t: { trip_id: [pattern index, offsets index, start minute, sv index, direction] }
+//   sv: [[service_id, 'SMTWTFS' flags from calendar.txt, '0000000' = dated only]]
+//   d: { direction_id: name }
+//   x: { stop_id: [[route, stop_id, metres], …] } other routes stopping at the
+//      same stop or within CONNECT_M of it, nearest first (connecting buses)
+const CONNECT_M = 100;
+function emitStops(trips, stopInfo, dirNames) {
   const dir = join(OUT, 'stops');
   mkdirSync(dir, { recursive: true });
   const byRoute = new Map();
@@ -353,10 +358,37 @@ function emitStops(trips, stopInfo) {
     if (!byRoute.has(t.route_name)) byRoute.set(t.route_name, []);
     byRoute.get(t.route_name).push(t);
   }
+  // Which routes stop at each stop, and a ~110 m grid of those stops.
+  const routesAt = new Map();
+  for (const [name, list] of byRoute) for (const tr of list) for (const r of tr.stops) {
+    if (!routesAt.has(r[1])) routesAt.set(r[1], new Set());
+    routesAt.get(r[1]).add(name);
+  }
+  const cell = 0.001, grid = new Map(), gk = (a, b) => a + ',' + b;
+  for (const id of routesAt.keys()) {
+    const si = stopInfo.get(id); if (!si || !isFinite(si.lat)) continue;
+    const k = gk(Math.floor(si.lat / cell), Math.floor(si.lng / cell));
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(id);
+  }
+  const metres = (a, b) => { const y = (a.lat - b.lat) * 111320, x = (a.lng - b.lng) * 111320 * Math.cos(a.lat * Math.PI / 180); return Math.hypot(x, y); };
+  const near = (id, self) => {
+    const a = stopInfo.get(id); if (!a || !isFinite(a.lat)) return [];
+    const la = Math.floor(a.lat / cell), lo = Math.floor(a.lng / cell), out = [];
+    for (let i = -1; i <= 1; i++) for (let j = -2; j <= 2; j++) for (const sid of grid.get(gk(la + i, lo + j)) || []) {
+      const m = Math.round(metres(a, stopInfo.get(sid)));
+      if (m > CONNECT_M) continue;
+      for (const rt of routesAt.get(sid)) if (rt !== self) out.push([rt, sid, m]);
+    }
+    return out.sort((x, y) => x[2] - y[2] || (x[0] < y[0] ? -1 : 1));
+  };
+  // calendar.txt weekday flags per service, Sunday first.
+  const flags = new Map(readCSV(join(BUS, 'calendar.txt')).map(r =>
+    [r.service_id, [r.sunday, r.monday, r.tuesday, r.wednesday, r.thursday, r.friday, r.saturday].map(x => x === '1' ? '1' : '0').join('')]));
   let bytes = 0;
   for (const [name, list] of byRoute) {
-    const s = {}, p = [], o = [], t = {};
-    const pIdx = new Map(), oIdx = new Map();
+    const s = {}, p = [], o = [], t = {}, sv = [], x = {};
+    const pIdx = new Map(), oIdx = new Map(), svIdx = new Map();
     for (const tr of list) {
       const rows = tr.stops.filter(r => r[2] != null).sort((a, b) => a[0] - b[0]);
       if (!rows.length) continue;
@@ -367,13 +399,15 @@ function emitStops(trips, stopInfo) {
       const off = rows.map(r => Math.round(r[2] / 60) - t0);
       const ok = off.join(',');
       if (!oIdx.has(ok)) { oIdx.set(ok, o.length); o.push(off); }
-      t[tr.trip_id] = [pIdx.get(pk), oIdx.get(ok)];
+      if (!svIdx.has(tr.service_id)) { svIdx.set(tr.service_id, sv.length); sv.push([tr.service_id, flags.get(tr.service_id) || '0000000']); }
+      t[tr.trip_id] = [pIdx.get(pk), oIdx.get(ok), t0, svIdx.get(tr.service_id), parseInt(tr.direction) || 0];
       for (const r of rows) if (!s[r[1]]) {
         const si = stopInfo.get(r[1]);
         s[r[1]] = si ? [si.name, si.lat, si.lng] : ['', null, null];
       }
     }
-    const json = JSON.stringify({ s, p, o, t });
+    for (const id of Object.keys(s)) { const n = near(id, name); if (n.length) x[id] = n; }
+    const json = JSON.stringify({ s, p, o, t, sv, d: (dirNames && dirNames.get(name)) || {}, x });
     bytes += json.length;
     writeFileSync(join(dir, `${name}.json`), json);
   }
@@ -474,7 +508,7 @@ async function main() {
 
   log('emitting JSON');
   emit(trips, stops, dirNames);
-  emitStops(trips, buildStopInfo());
+  emitStops(trips, buildStopInfo(), dirNames);
 
   log('computing calendar overrides (holidays)');
   const overrides = buildCalendarOverrides();
