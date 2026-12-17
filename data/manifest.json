@@ -1,7 +1,7 @@
 {
-  "generated_at": "2026-12-15T01:33:01.397Z",
-  "gtfs_version": "v202611220",
-  "feed_start": "20261122",
+  "generated_at": "2026-12-17T17:04:36.576Z",
+  "gtfs_version": "v202612200",
+  "feed_start": "20261220",
   "feed_end": "20270220",
   "routes": [
     "1",
@@ -160,7 +160,6 @@
     "LUCYGO",
     "LUCYGR",
     "M1",
-    "M1 Bus",
     "T1",
     "T2",
     "T3",
