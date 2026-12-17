@@ -304,6 +304,7 @@ function buildTrips(routes, services) {
       start_time: null, end_time: null,
       first_stop_id: null, last_stop_id: null,
       first_seq: Infinity, last_seq: -Infinity,
+      stops: [], // every stop_times row: [stop_sequence, stop_id, seconds, timepoint]
     });
   }
   return byTrip;
@@ -326,8 +327,64 @@ async function annotateTripsWithTimes(trips) {
       t.end_time = row.arrival_time || row.departure_time;
       t.last_stop_id = row.stop_id;
     }
+    t.stops.push([seq, row.stop_id, timeToSec(row.departure_time || row.arrival_time), row.timepoint === '1' ? 1 : 0]);
     if ((++n % 500000) === 0) log('stop_times rows:', n);
   });
+}
+
+function timeToSec(t) {
+  const m = /^(\d+):(\d+):(\d+)$/.exec(t || '');
+  return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : null;
+}
+
+// ── 7b. Every stop of every trip: data/stops/<route>.json ──────
+// Loaded by the Trip Sheets card when it is opened (its stop list, with the
+// live bus marked by the feed's next_stop_sequence / next_stop_id). Compact:
+//   s: { stop_id: [name, lat, lng] }       only the stops this route uses
+//   p: [ [[seq, stop_id, timepoint], …] ]  stop patterns, in stop order
+//   o: [ [min, …] ]                         minutes after the trip's first stop
+//   t: { trip_id: [pattern index, offsets index] }
+function emitStops(trips, stopInfo) {
+  const dir = join(OUT, 'stops');
+  mkdirSync(dir, { recursive: true });
+  const byRoute = new Map();
+  for (const t of trips.values()) {
+    if (!t.start_time || !t.stops.length) continue;
+    if (!byRoute.has(t.route_name)) byRoute.set(t.route_name, []);
+    byRoute.get(t.route_name).push(t);
+  }
+  let bytes = 0;
+  for (const [name, list] of byRoute) {
+    const s = {}, p = [], o = [], t = {};
+    const pIdx = new Map(), oIdx = new Map();
+    for (const tr of list) {
+      const rows = tr.stops.filter(r => r[2] != null).sort((a, b) => a[0] - b[0]);
+      if (!rows.length) continue;
+      const pat = rows.map(r => [r[0], r[1], r[3]]);
+      const pk = JSON.stringify(pat);
+      if (!pIdx.has(pk)) { pIdx.set(pk, p.length); p.push(pat); }
+      const t0 = Math.round(rows[0][2] / 60);
+      const off = rows.map(r => Math.round(r[2] / 60) - t0);
+      const ok = off.join(',');
+      if (!oIdx.has(ok)) { oIdx.set(ok, o.length); o.push(off); }
+      t[tr.trip_id] = [pIdx.get(pk), oIdx.get(ok)];
+      for (const r of rows) if (!s[r[1]]) {
+        const si = stopInfo.get(r[1]);
+        s[r[1]] = si ? [si.name, si.lat, si.lng] : ['', null, null];
+      }
+    }
+    const json = JSON.stringify({ s, p, o, t });
+    bytes += json.length;
+    writeFileSync(join(dir, `${name}.json`), json);
+  }
+  log(`stops: ${byRoute.size} routes, ${(bytes / 1e6).toFixed(1)} MB`);
+}
+
+function buildStopInfo() {
+  const r5 = x => Math.round(x * 1e5) / 1e5;
+  const byId = new Map();
+  for (const r of readCSV(join(BUS, 'stops.txt'))) byId.set(r.stop_id, { name: r.stop_name, lat: r5(+r.stop_lat), lng: r5(+r.stop_lon) });
+  return byId;
 }
 
 // ── 8. Emit per-route JSON + blocks.json + manifest ────────────
@@ -417,6 +474,7 @@ async function main() {
 
   log('emitting JSON');
   emit(trips, stops, dirNames);
+  emitStops(trips, buildStopInfo());
 
   log('computing calendar overrides (holidays)');
   const overrides = buildCalendarOverrides();
